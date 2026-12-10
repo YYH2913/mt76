@@ -2945,7 +2945,7 @@ static void mt7996_sta_set_decap_offload(struct ieee80211_hw *hw,
 	mutex_unlock(&dev->mt76.mutex);
 }
 
-static const char mt7996_gstrings_stats[][ETH_GSTRING_LEN] = {
+static const char mt7996_gstrings_band_tx_stats[][ETH_GSTRING_LEN] = {
 	"tx_ampdu_cnt",
 	"tx_stop_q_empty_cnt",
 	"tx_mpdu_attempts",
@@ -2985,6 +2985,9 @@ static const char mt7996_gstrings_stats[][ETH_GSTRING_LEN] = {
 	"tx_mu_mpdu",
 	"tx_mu_successful_mpdu",
 	"tx_su_successful_mpdu",
+};
+
+static const char mt7996_gstrings_ple_stats[][ETH_GSTRING_LEN] = {
 	"tx_msdu_pack_1",
 	"tx_msdu_pack_2",
 	"tx_msdu_pack_3",
@@ -2993,7 +2996,9 @@ static const char mt7996_gstrings_stats[][ETH_GSTRING_LEN] = {
 	"tx_msdu_pack_6",
 	"tx_msdu_pack_7",
 	"tx_msdu_pack_8",
+};
 
+static const char mt7996_gstrings_band_rx_stats[][ETH_GSTRING_LEN] = {
 	/* rx counters */
 	"rx_fifo_full_cnt",
 	"rx_mpdu_cnt",
@@ -3008,7 +3013,9 @@ static const char mt7996_gstrings_stats[][ETH_GSTRING_LEN] = {
 	"rx_pfdrop_cnt",
 	"rx_vec_queue_overflow_drop_cnt",
 	"rx_ba_cnt",
+};
 
+static const char mt7996_gstrings_vif_stats[][ETH_GSTRING_LEN] = {
 	/* per vif counters */
 	"v_tx_mode_cck",
 	"v_tx_mode_ofdm",
@@ -3047,7 +3054,10 @@ static const char mt7996_gstrings_stats[][ETH_GSTRING_LEN] = {
 	"v_tx_nss_4",
 };
 
-#define MT7996_SSTATS_LEN ARRAY_SIZE(mt7996_gstrings_stats)
+#define MT7996_SSTATS_LEN (ARRAY_SIZE(mt7996_gstrings_band_tx_stats) + \
+			   ARRAY_SIZE(mt7996_gstrings_ple_stats) + \
+			   ARRAY_SIZE(mt7996_gstrings_band_rx_stats) + \
+			   ARRAY_SIZE(mt7996_gstrings_vif_stats))
 
 /* Ethtool related API */
 static
@@ -3055,9 +3065,20 @@ void mt7996_get_et_strings(struct ieee80211_hw *hw,
 			   struct ieee80211_vif *vif,
 			   u32 sset, u8 *data)
 {
-	if (sset == ETH_SS_STATS)
-		memcpy(data, mt7996_gstrings_stats,
-		       sizeof(mt7996_gstrings_stats));
+	if (sset != ETH_SS_STATS)
+		return;
+
+	memcpy(data, mt7996_gstrings_band_tx_stats,
+	       sizeof(mt7996_gstrings_band_tx_stats));
+	data += sizeof(mt7996_gstrings_band_tx_stats);
+	memcpy(data, mt7996_gstrings_ple_stats,
+	       sizeof(mt7996_gstrings_ple_stats));
+	data += sizeof(mt7996_gstrings_ple_stats);
+	memcpy(data, mt7996_gstrings_band_rx_stats,
+	       sizeof(mt7996_gstrings_band_rx_stats));
+	data += sizeof(mt7996_gstrings_band_rx_stats);
+	memcpy(data, mt7996_gstrings_vif_stats,
+	       sizeof(mt7996_gstrings_vif_stats));
 }
 
 static
@@ -3070,21 +3091,75 @@ int mt7996_get_et_sset_count(struct ieee80211_hw *hw,
 	return 0;
 }
 
+struct mt7996_ethtool_worker_info {
+	struct mt76_ethtool_worker_info wi;
+	struct mt7996_vif *mvif;
+};
+
 static void mt7996_ethtool_worker(void *wi_data, struct ieee80211_sta *sta)
 {
-	struct mt76_ethtool_worker_info *wi = wi_data;
+	struct mt7996_ethtool_worker_info *info = wi_data;
 	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
 	struct mt7996_sta_link *msta_link;
 	unsigned int link_id;
 
-	if (msta->vif->deflink.mt76.idx != wi->idx)
+	if (msta->vif != info->mvif)
 		return;
 
 	for (link_id = 0; link_id < ARRAY_SIZE(msta->link); link_id++) {
 		msta_link = mt7996_sta_link(msta, link_id);
 		if (msta_link)
-			mt76_ethtool_worker(wi, &msta_link->wcid.stats, true);
+			mt76_ethtool_worker(&info->wi, &msta_link->wcid.stats,
+					    true);
 	}
+}
+
+static struct mt7996_phy *
+mt7996_ethtool_link_mask_phy(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+			     unsigned long links)
+{
+	unsigned int link_id;
+
+	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
+		struct mt7996_vif_link *link =
+			mt7996_vif_link(dev, vif, link_id);
+		struct mt7996_phy *phy =
+			link ? mt7996_vif_link_phy(link) : NULL;
+
+		if (phy)
+			return phy;
+	}
+
+	return NULL;
+}
+
+static struct mt7996_phy *
+mt7996_ethtool_vif_phy(struct mt7996_dev *dev, struct ieee80211_vif *vif)
+{
+	struct mt7996_vif *mvif = (struct mt7996_vif *)vif->drv_priv;
+	struct mt7996_phy *phy;
+
+	if (!mvif->deflink.mt76.mvif)
+		return NULL;
+
+	if (!ieee80211_vif_is_mld(vif))
+		return mt7996_vif_link_phy(&mvif->deflink);
+
+	if (mvif->mt76.deflink_id < IEEE80211_MLD_MAX_NUM_LINKS) {
+		struct mt7996_vif_link *link =
+			mt7996_vif_link(dev, vif, mvif->mt76.deflink_id);
+
+		phy = link ? mt7996_vif_link_phy(link) : NULL;
+		if (phy)
+			return phy;
+	}
+
+	phy = mt7996_ethtool_link_mask_phy(dev, vif, vif->active_links);
+	if (phy)
+		return phy;
+
+	return mt7996_ethtool_link_mask_phy(dev, vif,
+					    vif->valid_links & ~vif->active_links);
 }
 
 static
@@ -3094,90 +3169,99 @@ void mt7996_get_et_stats(struct ieee80211_hw *hw,
 {
 	struct mt7996_dev *dev = mt7996_hw_dev(hw);
 	struct mt7996_vif *mvif = (struct mt7996_vif *)vif->drv_priv;
-	struct mt7996_phy *phy = mt7996_vif_link_phy(&mvif->deflink);
-	struct mt76_mib_stats *mib = &phy->mib;
-	struct mt76_ethtool_worker_info wi = {
-		.data = data,
-		.idx = mvif->deflink.mt76.idx,
+	struct mt7996_ethtool_worker_info info = {
+		.wi = {
+			.data = data,
+		},
+		.mvif = mvif,
 	};
+	struct mt76_mib_stats *mib;
+	struct mt7996_phy *phy;
 	/* See mt7996_ampdu_stat_read_phy, etc */
 	int i, ei = 0;
 
-	if (!phy)
-		return;
-
 	mutex_lock(&dev->mt76.mutex);
 
-	mt7996_mac_update_stats(phy);
+	phy = mt7996_ethtool_vif_phy(dev, vif);
+	if (phy) {
+		mib = &phy->mib;
+		mt7996_mac_update_stats(phy);
+
+		data[ei++] = mib->tx_ampdu_cnt;
+		data[ei++] = mib->tx_stop_q_empty_cnt;
+		data[ei++] = mib->tx_mpdu_attempts_cnt;
+		data[ei++] = mib->tx_mpdu_success_cnt;
+		data[ei++] = mib->tx_rwp_fail_cnt;
+		data[ei++] = mib->tx_rwp_need_cnt;
+		data[ei++] = mib->tx_bf_ebf_ppdu_cnt;
+		data[ei++] = mib->tx_bf_ibf_ppdu_cnt;
+
+		/* Tx ampdu stat */
+		for (i = 0; i < 15 /*ARRAY_SIZE(bound)*/; i++)
+			data[ei++] = phy->mt76->aggr_stats[i];
+		data[ei++] = phy->mib.ba_miss_cnt;
+
+		/* Tx Beamformer monitor */
+		data[ei++] = mib->tx_bf_ibf_ppdu_cnt;
+		data[ei++] = mib->tx_bf_ebf_ppdu_cnt;
+
+		/* Tx Beamformer Rx feedback monitor */
+		data[ei++] = mib->tx_bf_rx_fb_all_cnt;
+		data[ei++] = mib->tx_bf_rx_fb_he_cnt;
+		data[ei++] = mib->tx_bf_rx_fb_vht_cnt;
+		data[ei++] = mib->tx_bf_rx_fb_ht_cnt;
+
+		data[ei++] = mib->tx_bf_rx_fb_bw;
+		data[ei++] = mib->tx_bf_rx_fb_nc_cnt;
+		data[ei++] = mib->tx_bf_rx_fb_nr_cnt;
+
+		/* Tx Beamformee Rx NDPA & Tx feedback report */
+		data[ei++] = mib->tx_bf_fb_cpl_cnt;
+		data[ei++] = mib->tx_bf_fb_trig_cnt;
+
+		/* Tx SU & MU counters */
+		data[ei++] = mib->tx_mu_bf_cnt;
+		data[ei++] = mib->tx_mu_mpdu_cnt;
+		data[ei++] = mib->tx_mu_acked_mpdu_cnt;
+		data[ei++] = mib->tx_su_acked_mpdu_cnt;
+	} else {
+		ei = ARRAY_SIZE(mt7996_gstrings_band_tx_stats);
+	}
+
 	mt7996_mac_update_ple_stats(dev);
-
-	data[ei++] = mib->tx_ampdu_cnt;
-	data[ei++] = mib->tx_stop_q_empty_cnt;
-	data[ei++] = mib->tx_mpdu_attempts_cnt;
-	data[ei++] = mib->tx_mpdu_success_cnt;
-	data[ei++] = mib->tx_rwp_fail_cnt;
-	data[ei++] = mib->tx_rwp_need_cnt;
-	data[ei++] = mib->tx_bf_ebf_ppdu_cnt;
-	data[ei++] = mib->tx_bf_ibf_ppdu_cnt;
-
-	/* Tx ampdu stat */
-	for (i = 0; i < 15 /*ARRAY_SIZE(bound)*/; i++)
-		data[ei++] = phy->mt76->aggr_stats[i];
-	data[ei++] = phy->mib.ba_miss_cnt;
-
-	/* Tx Beamformer monitor */
-	data[ei++] = mib->tx_bf_ibf_ppdu_cnt;
-	data[ei++] = mib->tx_bf_ebf_ppdu_cnt;
-
-	/* Tx Beamformer Rx feedback monitor */
-	data[ei++] = mib->tx_bf_rx_fb_all_cnt;
-	data[ei++] = mib->tx_bf_rx_fb_he_cnt;
-	data[ei++] = mib->tx_bf_rx_fb_vht_cnt;
-	data[ei++] = mib->tx_bf_rx_fb_ht_cnt;
-
-	data[ei++] = mib->tx_bf_rx_fb_bw;
-	data[ei++] = mib->tx_bf_rx_fb_nc_cnt;
-	data[ei++] = mib->tx_bf_rx_fb_nr_cnt;
-
-	/* Tx Beamformee Rx NDPA & Tx feedback report */
-	data[ei++] = mib->tx_bf_fb_cpl_cnt;
-	data[ei++] = mib->tx_bf_fb_trig_cnt;
-
-	/* Tx SU & MU counters */
-	data[ei++] = mib->tx_mu_bf_cnt;
-	data[ei++] = mib->tx_mu_mpdu_cnt;
-	data[ei++] = mib->tx_mu_acked_mpdu_cnt;
-	data[ei++] = mib->tx_su_acked_mpdu_cnt;
-
 	/* Tx amsdu info (pack-count histogram) */
 	for (i = 0; i < ARRAY_SIZE(dev->tx_amsdu); i++)
 		data[ei++] = dev->tx_amsdu[i];
 
-	/* rx counters */
-	data[ei++] = mib->rx_fifo_full_cnt;
-	data[ei++] = mib->rx_mpdu_cnt;
-	data[ei++] = mib->channel_idle_cnt;
-	data[ei++] = mib->rx_vector_mismatch_cnt;
-	data[ei++] = mib->rx_delimiter_fail_cnt;
-	data[ei++] = mib->rx_len_mismatch_cnt;
-	data[ei++] = mib->rx_ampdu_cnt;
-	data[ei++] = mib->rx_ampdu_bytes_cnt;
-	data[ei++] = mib->rx_ampdu_valid_subframe_cnt;
-	data[ei++] = mib->rx_ampdu_valid_subframe_bytes_cnt;
-	data[ei++] = mib->rx_pfdrop_cnt;
-	data[ei++] = mib->rx_vec_queue_overflow_drop_cnt;
-	data[ei++] = mib->rx_ba_cnt;
+	if (phy) {
+		/* rx counters */
+		data[ei++] = mib->rx_fifo_full_cnt;
+		data[ei++] = mib->rx_mpdu_cnt;
+		data[ei++] = mib->channel_idle_cnt;
+		data[ei++] = mib->rx_vector_mismatch_cnt;
+		data[ei++] = mib->rx_delimiter_fail_cnt;
+		data[ei++] = mib->rx_len_mismatch_cnt;
+		data[ei++] = mib->rx_ampdu_cnt;
+		data[ei++] = mib->rx_ampdu_bytes_cnt;
+		data[ei++] = mib->rx_ampdu_valid_subframe_cnt;
+		data[ei++] = mib->rx_ampdu_valid_subframe_bytes_cnt;
+		data[ei++] = mib->rx_pfdrop_cnt;
+		data[ei++] = mib->rx_vec_queue_overflow_drop_cnt;
+		data[ei++] = mib->rx_ba_cnt;
+	} else {
+		ei += ARRAY_SIZE(mt7996_gstrings_band_rx_stats);
+	}
 
 	/* Add values for all stations owned by this vif */
-	wi.initial_stat_idx = ei;
-	ieee80211_iterate_stations_atomic(hw, mt7996_ethtool_worker, &wi);
+	info.wi.initial_stat_idx = ei;
+	ieee80211_iterate_stations_atomic(hw, mt7996_ethtool_worker, &info);
 
 	mutex_unlock(&dev->mt76.mutex);
 
-	if (wi.sta_count == 0)
+	if (info.wi.sta_count == 0)
 		return;
 
-	ei += wi.worker_stat_count;
+	ei += info.wi.worker_stat_count;
 	if (ei != MT7996_SSTATS_LEN)
 		dev_err(dev->mt76.dev, "ei: %d  MT7996_SSTATS_LEN: %d",
 			ei, (int)MT7996_SSTATS_LEN);
