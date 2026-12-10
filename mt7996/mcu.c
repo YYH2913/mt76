@@ -1111,12 +1111,15 @@ mt7996_mcu_uni_rx_unsolicited_event(struct mt7996_dev *dev, struct sk_buff *skb)
 
 void mt7996_mcu_rx_event(struct mt7996_dev *dev, struct sk_buff *skb)
 {
-	struct mt7996_mcu_rxd *rxd = (struct mt7996_mcu_rxd *)skb->data;
+	struct mt7996_mcu_rxd *rxd;
 
-	if (skb->len < offsetofend(struct mt7996_mcu_rxd, ext_eid)) {
+	if (skb->len < offsetofend(struct mt7996_mcu_rxd, ext_eid) ||
+	    skb_linearize(skb)) {
 		dev_kfree_skb(skb);
 		return;
 	}
+
+	rxd = (struct mt7996_mcu_rxd *)skb->data;
 
 	if (rxd->option & MCU_UNI_CMD_UNSOLICITED_EVENT) {
 		mt7996_mcu_uni_rx_unsolicited_event(dev, skb);

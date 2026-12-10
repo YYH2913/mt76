@@ -437,18 +437,12 @@ mt7996_mac_fill_rx(struct mt7996_dev *dev, enum mt76_rxq_id q,
 	struct mt76_phy *mphy = &dev->mt76.phy;
 	struct mt7996_phy *phy = &dev->phy;
 	struct ieee80211_supported_band *sband;
-	__le32 *rxd = (__le32 *)skb->data;
-	__le32 *rxv = NULL;
-	u32 rxd0 = le32_to_cpu(rxd[0]);
-	u32 rxd1 = le32_to_cpu(rxd[1]);
-	u32 rxd2 = le32_to_cpu(rxd[2]);
-	u32 rxd3 = le32_to_cpu(rxd[3]);
-	u32 rxd4 = le32_to_cpu(rxd[4]);
+	__le32 *rxd, *rxv = NULL;
+	u32 rxd0, rxd1, rxd2, rxd3, rxd4, rxd_len;
 	u32 csum_mask = MT_RXD3_NORMAL_IP_SUM | MT_RXD3_NORMAL_UDP_TCP_SUM;
 	u32 csum_status = *(u32 *)skb->cb;
 	u32 mesh_mask = MT_RXD0_MESH | MT_RXD0_MHCP;
-	bool is_mesh = (rxd0 & mesh_mask) == mesh_mask;
-	bool unicast, insert_ccmp_hdr = false;
+	bool is_mesh, unicast, insert_ccmp_hdr = false;
 	u8 remove_pad, amsdu_info, band_idx;
 	u8 mode = 0, qos_ctl = 0;
 	bool hdr_trans;
@@ -458,6 +452,17 @@ mt7996_mac_fill_rx(struct mt7996_dev *dev, enum mt76_rxq_id q,
 	int idx;
 	u8 hw_aggr = false;
 	struct mt7996_sta *msta = NULL;
+
+	if (!pskb_may_pull(skb, 8 * sizeof(__le32)))
+		return -EINVAL;
+
+	rxd = (__le32 *)skb->data;
+	rxd0 = le32_to_cpu(rxd[0]);
+	rxd1 = le32_to_cpu(rxd[1]);
+	rxd2 = le32_to_cpu(rxd[2]);
+	rxd3 = le32_to_cpu(rxd[3]);
+	rxd4 = le32_to_cpu(rxd[4]);
+	is_mesh = (rxd0 & mesh_mask) == mesh_mask;
 
 	hw_aggr = status->aggr;
 	memset(status, 0, sizeof(*status));
@@ -539,7 +544,23 @@ mt7996_mac_fill_rx(struct mt7996_dev *dev, enum mt76_rxq_id q,
 	if (rxd2 & MT_RXD2_NORMAL_MAX_LEN_ERROR)
 		return -EINVAL;
 
-	rxd += 8;
+	rxd_len = 8 * sizeof(__le32);
+	if (rxd1 & MT_RXD1_NORMAL_GROUP_4)
+		rxd_len += 4 * sizeof(__le32);
+	if (rxd1 & MT_RXD1_NORMAL_GROUP_1)
+		rxd_len += 4 * sizeof(__le32);
+	if (rxd1 & MT_RXD1_NORMAL_GROUP_2)
+		rxd_len += 4 * sizeof(__le32);
+	if (rxd1 & MT_RXD1_NORMAL_GROUP_3) {
+		rxd_len += 4 * sizeof(__le32);
+		if (rxd1 & MT_RXD1_NORMAL_GROUP_5)
+			rxd_len += 24 * sizeof(__le32);
+	}
+
+	if (rxd_len >= skb->len || !pskb_may_pull(skb, rxd_len))
+		return -EINVAL;
+
+	rxd = (__le32 *)skb->data + 8;
 	if (rxd1 & MT_RXD1_NORMAL_GROUP_4) {
 		u32 v0 = le32_to_cpu(rxd[0]);
 		u32 v2 = le32_to_cpu(rxd[2]);
@@ -549,8 +570,6 @@ mt7996_mac_fill_rx(struct mt7996_dev *dev, enum mt76_rxq_id q,
 		seq_ctrl = FIELD_GET(MT_RXD10_SEQ_CTRL, v2);
 
 		rxd += 4;
-		if ((u8 *)rxd - skb->data >= skb->len)
-			return -EINVAL;
 	}
 
 	if (rxd1 & MT_RXD1_NORMAL_GROUP_1) {
@@ -580,8 +599,6 @@ mt7996_mac_fill_rx(struct mt7996_dev *dev, enum mt76_rxq_id q,
 			}
 		}
 		rxd += 4;
-		if ((u8 *)rxd - skb->data >= skb->len)
-			return -EINVAL;
 	}
 
 	if (rxd1 & MT_RXD1_NORMAL_GROUP_2) {
@@ -602,8 +619,6 @@ mt7996_mac_fill_rx(struct mt7996_dev *dev, enum mt76_rxq_id q,
 		}
 
 		rxd += 4;
-		if ((u8 *)rxd - skb->data >= skb->len)
-			return -EINVAL;
 	}
 
 	/* RXD Group 3 - P-RXV */
@@ -613,8 +628,6 @@ mt7996_mac_fill_rx(struct mt7996_dev *dev, enum mt76_rxq_id q,
 
 		rxv = rxd;
 		rxd += 4;
-		if ((u8 *)rxd - skb->data >= skb->len)
-			return -EINVAL;
 
 		v3 = le32_to_cpu(rxv[3]);
 
@@ -625,11 +638,8 @@ mt7996_mac_fill_rx(struct mt7996_dev *dev, enum mt76_rxq_id q,
 		status->chain_signal[3] = to_rssi(MT_PRXV_RCPI3, v3);
 
 		/* RXD Group 5 - C-RXV */
-		if (rxd1 & MT_RXD1_NORMAL_GROUP_5) {
+		if (rxd1 & MT_RXD1_NORMAL_GROUP_5)
 			rxd += 24;
-			if ((u8 *)rxd - skb->data >= skb->len)
-				return -EINVAL;
-		}
 
 		ret = mt7996_mac_fill_rx_rate(dev, status, sband, rxv, &mode);
 		if (ret < 0)
@@ -1737,8 +1747,13 @@ bool mt7996_rx_check(struct mt76_dev *mdev, void *data, int len)
 {
 	struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev, mt76);
 	__le32 *rxd = (__le32 *)data;
-	__le32 *end = (__le32 *)&rxd[len / 4];
+	__le32 *end;
 	enum rx_pkt_type type;
+
+	if (len < (int)sizeof(*rxd))
+		return false;
+
+	end = (__le32 *)&rxd[len / 4];
 
 	type = le32_get_bits(rxd[0], MT_RXD0_PKT_TYPE);
 	if (type != PKT_TYPE_NORMAL) {
@@ -1769,10 +1784,17 @@ void mt7996_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
 			 struct sk_buff *skb, u32 *info)
 {
 	struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev, mt76);
-	__le32 *rxd = (__le32 *)skb->data;
-	__le32 *end = (__le32 *)&skb->data[skb_headlen(skb)];
+	__le32 *rxd;
+	__le32 *end;
 	enum rx_pkt_type type;
 
+	if (!pskb_may_pull(skb, sizeof(*rxd))) {
+		dev_kfree_skb(skb);
+		return;
+	}
+
+	rxd = (__le32 *)skb->data;
+	end = (__le32 *)&skb->data[skb_headlen(skb)];
 	type = le32_get_bits(rxd[0], MT_RXD0_PKT_TYPE);
 	if (type != PKT_TYPE_NORMAL) {
 		u32 sw_type = le32_get_bits(rxd[0], MT_RXD0_SW_PKT_TYPE_MASK);
@@ -1805,7 +1827,8 @@ void mt7996_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
 		dev_kfree_skb(skb);
 		break;
 	case PKT_TYPE_RX_FW_MONITOR:
-		mt7996_debugfs_rx_fw_monitor(dev, skb->data, skb->len);
+		if (dev->relay_fwlog && !skb_linearize(skb))
+			mt7996_debugfs_rx_fw_monitor(dev, skb->data, skb->len);
 		dev_kfree_skb(skb);
 		break;
 	case PKT_TYPE_NORMAL:
