@@ -164,14 +164,15 @@ static struct mt7996_coredump *mt7996_coredump_build(struct mt7996_dev *dev)
 	struct mt7996_crash_data *crash_data = dev->coredump.crash_data;
 	struct mt7996_coredump *dump;
 	struct mt7996_coredump_mem *dump_mem;
-	size_t len, sofar = 0, hdr_len = sizeof(*dump);
+	size_t len, mem_len, sofar = 0, hdr_len = sizeof(*dump);
 	unsigned char *buf;
 	bool exception;
 
 	len = hdr_len;
+	mem_len = READ_ONCE(coredump_memdump) ? crash_data->memdump_buf_len : 0;
 
-	if (coredump_memdump && crash_data->memdump_buf_len)
-		len += sizeof(*dump_mem) + crash_data->memdump_buf_len;
+	if (mem_len)
+		len += sizeof(*dump_mem) + mem_len;
 
 	sofar += hdr_len;
 
@@ -202,11 +203,10 @@ static struct mt7996_coredump *mt7996_coredump_build(struct mt7996_dev *dev)
 	mt7996_coredump_fw_stack(dev, dump, exception);
 
 	/* gather memory content */
-	if (coredump_memdump && crash_data->memdump_buf_len) {
+	if (mem_len) {
 		dump_mem = (struct mt7996_coredump_mem *)(buf + sofar);
-		dump_mem->len = crash_data->memdump_buf_len;
-		memcpy(dump_mem->data, crash_data->memdump_buf,
-		       crash_data->memdump_buf_len);
+		dump_mem->len = mem_len;
+		memcpy(dump_mem->data, crash_data->memdump_buf, mem_len);
 	}
 
 	mutex_unlock(&dev->dump_mutex);
@@ -237,20 +237,19 @@ int mt7996_coredump_register(struct mt7996_dev *dev)
 	if (!crash_data)
 		return -ENOMEM;
 
-	dev->coredump.crash_data = crash_data;
-
-	if (coredump_memdump) {
+	if (READ_ONCE(coredump_memdump)) {
 		crash_data->memdump_buf_len = mt7996_coredump_get_mem_size(dev);
-		if (!crash_data->memdump_buf_len)
-			/* no memory content */
-			return 0;
-
-		crash_data->memdump_buf = vzalloc(crash_data->memdump_buf_len);
-		if (!crash_data->memdump_buf) {
-			vfree(crash_data);
-			return -ENOMEM;
+		if (crash_data->memdump_buf_len) {
+			crash_data->memdump_buf =
+				vzalloc(crash_data->memdump_buf_len);
+			if (!crash_data->memdump_buf) {
+				vfree(crash_data);
+				return -ENOMEM;
+			}
 		}
 	}
+
+	dev->coredump.crash_data = crash_data;
 
 	return 0;
 }
